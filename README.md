@@ -28,7 +28,15 @@ MT4 (EA) → GitHub (branch `data`) → page tracker (GitHub Pages)
 3. **Tools > Options > Expert Advisors**: tandakan *Allow WebRequest for listed URL* dan tambah `https://api.github.com`.
 4. Buka chart gold D1, H4, H1, M30, M15 dan M5 sekali supaya sejarah harga dimuat turun.
 5. Pasang EA pada **satu** chart gold. Isi `GitHubRepo` (`nama-anda/gold-tracker`) dan `GitHubToken`.
-6. Penjuru chart patut menunjukkan `GitHub: OK`. Page akan ikut dalam beberapa minit.
+6. Panel atas chart patut menunjukkan `GITHUB OK`. Page akan ikut dalam beberapa minit.
+
+## Panel atas chart
+
+- Klik tajuk panel untuk kecilkan atau besarkan.
+- Klik baris timeframe untuk tunjuk garisan: emas = entry, merah = SL, hijau = TP. Klik sekali lagi untuk kembali automatik.
+- Baris hijau atau merah = setup lulus penapis. Baris kelabu = tidak lulus atau tiada setup.
+- `PopupAlert = true`: popup dan bunyi bila ada setup baru.
+- `PhoneAlert = true`: amaran ke aplikasi MT4 telefon. Isi MetaQuotes ID dahulu di **Tools > Options > Notifications**.
 
 ## 4. Auto trading (demo dahulu)
 
@@ -62,7 +70,7 @@ Guna **Strategy Tester** MT4 dengan model *Every tick*, kemudian akaun demo. Str
 
 | Mesej | Penyelesaian |
 |---|---|
-| `Gagal (ref ...)` | Pastikan guna EA versi 1.01 atau lebih baru, kemudian semak tab *Experts* |
+| `Gagal (ref ...)` | Pastikan guna EA versi 1.10 atau lebih baru, kemudian semak tab *Experts* |
 | `Gagal (tree 401)` | Token salah atau tamat tempoh |
 | `Gagal (tree 403)` atau `404` | Token tiada akses Contents, atau nama repo salah |
 | `Gagal (tree 409)` | Repo masih kosong, muat naik `index.html` dahulu |

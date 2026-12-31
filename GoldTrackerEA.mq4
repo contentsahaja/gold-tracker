@@ -5,7 +5,7 @@
 //| Pasang pada SATU chart gold sahaja (timeframe apa pun).          |
 //+------------------------------------------------------------------+
 #property strict
-#property version "1.01"
+#property version "1.10"
 
 input string  A_ = "===== AUTO TRADING =====";
 input bool    AutoTrade        = false;  // Hidupkan auto trading
@@ -35,6 +35,22 @@ input string  C_ = "===== GITHUB =====";
 input string  GitHubRepo  = "";          // GitHubRepo: contoh ali123/gold-tracker
 input string  GitHubToken = "";          // GitHubToken: tampal kod github_pat_...
 input int     PushSeconds = 120;         // Hantar setiap berapa saat (min 60)
+
+input string  D_ = "===== PANEL DAN AMARAN =====";
+input bool    ShowPanel   = true;        // Tunjuk panel atas chart
+input bool    ShowLines   = true;        // Tunjuk garisan entry, SL dan TP
+input int     PanelFont   = 10;          // Saiz tulisan panel (8 hingga 16)
+input bool    PopupAlert  = false;       // Popup dan bunyi bila ada setup baru
+input bool    PhoneAlert  = false;       // Hantar ke telefon (perlu MetaQuotes ID)
+
+#define VER   "1.10"
+#define C_BG    0x22101B
+#define C_LINE  0x4F3246
+#define C_INK   0xEEF4FB
+#define C_DIM   0xC4AEBF
+#define C_BUY   0xA4E04F
+#define C_SELL  0x687DFF
+#define C_GOLD  0x63CDF4
 
 #define NTF   6
 #define NBARS 400
@@ -79,6 +95,11 @@ double   sp[MAXSW];  int sb[MAXSW];  int stp[MAXSW];  int ns = 0;
 int      gOff = 0;               // masa broker tolak UTC, saat
 datetime gLastPush = 0, gLastRun = 0;
 string   gMsg = "", gPushMsg = "", gRefId = "";
+int      gSel = -1;              // timeframe yang garisannya dipilih, -1 = automatik
+bool     gMini = false;          // panel dikecilkan
+datetime gLastOk = 0, gLastTick = 0;
+datetime gSeen[NTF];
+bool     gFirst = true;
 int      gAuto = 0;              // 1 = boleh letak order baru
 
 //+------------------------------------------------------------------+
@@ -92,15 +113,18 @@ int OnInit()
       return(INIT_PARAMETERS_INCORRECT);
    }
    for(int i = 0; i < NTF; i++) { g[i].ready = false; g[i].s.on = false; gRetry[i] = 0; }
+   gFirst = true; gLastTick = TimeLocal(); gLastOk = TimeLocal();
+   ChartSetInteger(0, CHART_FOREGROUND, false);          // panel di depan candle
    if(GlobalVariableCheck("GT_off")) gOff = (int)GlobalVariableGet("GT_off");
    EventSetTimer(5);
    return(INIT_SUCCEEDED);
 }
 
-void OnDeinit(const int reason) { EventKillTimer(); Comment(""); }
+void OnDeinit(const int reason) { EventKillTimer(); Comment(""); ObjectsDeleteAll(0, "GT_"); }
 
 void OnTick()
 {
+   gLastTick = TimeLocal();
    if(!IsTesting())
    {
       // Tick baru sampai: beza masa broker dengan UTC, bundar ke 30 minit
@@ -117,16 +141,19 @@ void Run()
    gLastRun = TimeCurrent();
    for(int i = 0; i < NTF; i++) Analyze(i);
    for(int j = 0; j < NTF; j++) ScoreSetup(j);
+   StartDay();
    CheckAuto();
    ManagePending();
    if(gAuto == 1)
       for(int k = 0; k < NTF; k++) TryOrder(k);
-   Comment("Gold Tracker\nAuto: ", gMsg, "\nGitHub: ", gPushMsg);
+   Notify();
+   Draw();
    // Hantar data paling akhir supaya rangkaian perlahan tidak menahan order
    if(!IsTesting() && TimeLocal() - gLastPush >= MathMax(60, PushSeconds))
    {
       gLastPush = TimeLocal();
       Push();
+      Draw();
    }
 }
 
@@ -352,7 +379,7 @@ int CountOurs(int tf)
 }
 
 // Kira dari ekuiti keseluruhan akaun; deposit/withdraw pada hari itu turut dikira.
-bool DailyLossHit()
+void StartDay()
 {
    double day = MathFloor((double)TimeCurrent() / 86400.0);
    if(!GlobalVariableCheck(Key("day")) || GlobalVariableGet(Key("day")) != day)
@@ -361,6 +388,10 @@ bool DailyLossHit()
       GlobalVariableSet(Key("eq"), AccountEquity());
       GlobalVariableSet(Key("stop"), 0);
    }
+}
+
+bool DailyLossHit()
+{
    double start = GlobalVariableGet(Key("eq"));
    if(start > 0 && (start - AccountEquity()) / start * 100.0 >= MaxDailyLossPct)
       GlobalVariableSet(Key("stop"), 1);                 // kekal berhenti sampai esok
@@ -455,6 +486,237 @@ void TryOrder(int i)
    if(ticket < 0) { Print("OrderSend gagal ", NAMES[i], " ralat ", err); return; }
    GlobalVariableSet(Key(NAMES[i]), (double)g[i].s.time);
    Print("Order ", NAMES[i], " tiket ", ticket, " lot ", lot);
+   if(PhoneAlert && !IsTesting()) SendNotification("Gold: limit order " + NAMES[i] + " diletak, entry " + N(g[i].s.entry));
+}
+
+//+------------------------------------------------------------------+
+//| PANEL DAN AMARAN                                                 |
+//+------------------------------------------------------------------+
+string Side(int dir) { if(dir > 0) return("BUY"); return("SELL"); }
+string Pad(string s, int n) { while(StringLen(s) < n) s += " "; return(s); }
+int    SideColor(int dir) { if(dir > 0) return(C_BUY); if(dir < 0) return(C_SELL); return(C_DIM); }
+
+// Sama dengan arah pada page: 1 buy, -1 sell, 0 tiada
+int Verdict(string &word, string &why)
+{
+   int up = 0, down = 0;
+   string names = "";
+   for(int i = 0; i < NTF; i++)
+   {
+      if(!g[i].ready || !g[i].s.on || !g[i].s.ok) continue;
+      if(g[i].s.dir > 0) up++; else down++;
+      if(names != "") names += " ";
+      names += NAMES[i];
+   }
+   if(!IsConnected() || TimeLocal() - gLastTick > 900)
+      { word = "TIADA HARGA"; why = "Pasaran tutup atau MT4 terputus"; return(0); }
+   if(up + down == 0)     { word = "TUNGGU"; why = "Tiada setup yang lulus penapis"; return(0); }
+   if(up > 0 && down > 0) { word = "CAMPUR"; why = "Arah bercanggah: " + names; return(0); }
+   why = "Setup lulus: " + names;
+   if(up > 0) { word = "BUY"; return(1); }
+   word = "SELL";
+   return(-1);
+}
+
+void Notify()
+{
+   for(int i = 0; i < NTF; i++)
+   {
+      if(!g[i].ready || !g[i].s.on || !g[i].s.ok || g[i].s.state != 0 || gSeen[i] == g[i].s.time) continue;
+      gSeen[i] = g[i].s.time;
+      if(gFirst || IsTesting()) continue;                // jangan bising semasa mula
+      string msg = "Gold " + NAMES[i] + " " + Side(g[i].s.dir) + " limit " + N(g[i].s.entry)
+                 + ", SL " + N(g[i].s.sl) + ", TP " + N(g[i].s.tp);
+      if(PopupAlert) Alert(msg);
+      if(PhoneAlert) SendNotification(msg);
+   }
+   gFirst = false;
+}
+
+void Text(string id, int x, int y, string s, int size, int clr)
+{
+   string name = "GT_" + id;
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetString(0, name, OBJPROP_FONT, "Consolas");
+   }
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, size);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   if(s == "") s = " ";                                  // label kosong dipapar sebagai "Label"
+   ObjectSetString(0, name, OBJPROP_TEXT, s);
+}
+
+void Line(string id, bool show, double price, int clr, int style)
+{
+   string name = "GT_" + id;
+   if(!show) { ObjectDelete(0, name); return; }
+   if(ObjectFind(0, name) < 0)
+   {
+      ObjectCreate(0, name, OBJ_HLINE, 0, 0, price);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, name, OBJPROP_BACK, true);
+   }
+   ObjectSetDouble(0, name, OBJPROP_PRICE, price);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetInteger(0, name, OBJPROP_STYLE, style);
+}
+
+string OrdersText()
+{
+   int open = 0, wait = 0;
+   double sum = 0;
+   for(int k = OrdersTotal() - 1; k >= 0; k--)
+   {
+      if(!OrderSelect(k, SELECT_BY_POS, MODE_TRADES) || TfOfOrder() < 0) continue;
+      if(OrderType() != OP_BUY && OrderType() != OP_SELL) { wait++; continue; }
+      open++;
+      double risk = MathAbs(OrderOpenPrice() - OrderStopLoss());
+      if(OrderStopLoss() <= 0 || risk <= 0) continue;
+      if(OrderType() == OP_BUY) sum += (Bid - OrderOpenPrice()) / risk;
+      else                      sum += (OrderOpenPrice() - Ask) / risk;
+   }
+   string s = IntegerToString(open) + " terbuka, " + IntegerToString(wait) + " menunggu";
+   if(open > 0) s += ", terapung " + DoubleToString(sum, 2) + "R";
+   return(s);
+}
+
+void Draw()
+{
+   if(IsTesting() && !IsVisualMode()) return;
+   int best = gSel;
+   if(best < 0)                                          // automatik: setup lulus, timeframe paling besar
+      for(int a = NTF - 1; a >= 0; a--) if(g[a].ready && g[a].s.on && g[a].s.ok) best = a;
+   bool has = ShowLines && best >= 0 && g[best].ready && g[best].s.on;
+   int style = STYLE_DOT;
+   if(has && g[best].s.ok) style = STYLE_SOLID;
+   double e = 0, sl = 0, tp = 0;
+   if(has) { e = g[best].s.entry; sl = g[best].s.sl; tp = g[best].s.tp; }
+   Line("lineE", has, e, C_GOLD, style);
+   Line("lineS", has, sl, C_SELL, style);
+   Line("lineT", has, tp, C_BUY, style);
+   if(!ShowPanel) { ChartRedraw(); return; }
+
+   int f = (int)MathMax(8, MathMin(16, PanelFont));
+   uint cw = 0, ch = 0;                                  // saiz huruf sebenar, ikut DPI skrin
+   TextSetFont("Consolas", -f * 10);
+   TextGetSize("0", cw, ch);
+   int w = (int)cw, h = (int)ch;
+   if(w < 3 || h < 6) { w = f * 3 / 4; h = f * 8 / 5; }
+   int rowH = h + h / 3, x0 = 10, y0 = 24, pad = w + w / 2;
+   int x = x0 + pad, y = y0 + h / 2;
+
+   if(ObjectFind(0, "GT_bg") < 0)
+   {
+      ObjectCreate(0, "GT_bg", OBJ_RECTANGLE_LABEL, 0, 0, 0);
+      ObjectSetInteger(0, "GT_bg", OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, "GT_bg", OBJPROP_BORDER_TYPE, BORDER_FLAT);
+      ObjectSetInteger(0, "GT_bg", OBJPROP_BGCOLOR, C_BG);
+      ObjectSetInteger(0, "GT_bg", OBJPROP_COLOR, C_LINE);
+      ObjectSetInteger(0, "GT_bg", OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, "GT_bg", OBJPROP_HIDDEN, true);
+   }
+   ObjectSetInteger(0, "GT_bg", OBJPROP_XDISTANCE, x0);
+   ObjectSetInteger(0, "GT_bg", OBJPROP_YDISTANCE, y0);
+   ObjectSetInteger(0, "GT_bg", OBJPROP_XSIZE, 58 * w + 2 * pad);
+
+   string word = "", why = "";
+   int dir = Verdict(word, why);
+   string head = "GOLD TRACKER ";
+   head += VER;
+   head += "  [klik: kecil/besar]";
+   string acc = "AKAUN DEMO";
+   if(!IsDemo()) acc = "AKAUN REAL";
+   Text("title", x, y, Pad(head, 48) + acc, f, C_GOLD);
+   y += rowH + h / 4;
+   int vc = C_INK;
+   if(dir != 0) vc = SideColor(dir);
+   Text("word", x, y, word, f * 2, vc);
+   y += 2 * h + h / 2;
+   Text("why", x, y, why, f, C_INK);
+   y += rowH;
+   Text("px", x, y, "Bid " + N(Bid) + "   Spread " + N(Ask - Bid), f, C_DIM);
+   y += rowH;
+   if(gMini)
+   {
+      ObjectsDeleteAll(0, "GT_r_");
+      ObjectSetInteger(0, "GT_bg", OBJPROP_YSIZE, y - y0 + h / 3);
+      ChartRedraw();
+      return;
+   }
+
+   y += h / 3;
+   Text("r_head", x, y, "  TF   TREND    SETUP  ENTRY    SL       TP       RR   SKOR", f, C_DIM);
+   y += rowH;
+   for(int i = 0; i < NTF; i++)
+   {
+      string s = "  ";
+      if(i == best) s = "> ";
+      s += Pad(NAMES[i], 5);
+      int c = C_DIM;
+      if(!g[i].ready) s += "memuatkan sejarah harga";
+      else
+      {
+         string tr = "NEUTRAL";
+         if(g[i].trend > 0) tr = "NAIK";
+         if(g[i].trend < 0) tr = "TURUN";
+         s += Pad(tr, 9);
+         if(!g[i].s.on) s += "-";
+         else
+         {
+            s += Pad(Side(g[i].s.dir), 7) + Pad(N(g[i].s.entry), 9) + Pad(N(g[i].s.sl), 9) + Pad(N(g[i].s.tp), 9)
+               + Pad(DoubleToString(g[i].s.rr, 1), 5) + IntegerToString(g[i].s.score) + "/8";
+            if(g[i].s.ok) c = SideColor(g[i].s.dir);
+         }
+      }
+      Text("r_tf" + IntegerToString(i), x, y, s, f, c);
+      y += rowH;
+   }
+
+   y += h / 3;
+   int ac = C_GOLD;
+   if(gAuto == 1) ac = C_BUY;
+   Text("r_auto", x, y, StringSubstr("AUTO      " + gMsg, 0, 60), f, ac);
+   y += rowH;
+   Text("r_ord", x, y, "ORDER     " + OrdersText(), f, C_INK);
+   y += rowH;
+   double start = GlobalVariableGet(Key("eq")), pct = 0;
+   if(start > 0) pct = (AccountEquity() / start - 1) * 100;
+   string day = "HARI INI  ";
+   if(pct >= 0) day += "+";
+   day += N(pct) + "% ekuiti akaun";
+   if(MaxDailyLossPct > 0) day += "  (had -" + N(MaxDailyLossPct) + "%)";
+   int dc = C_BUY;
+   if(pct < 0) dc = C_SELL;
+   Text("r_day", x, y, day, f, dc);
+   y += rowH;
+   int ago = (int)(TimeLocal() - gLastOk), gc = C_BUY;
+   string net = "GITHUB    " + gPushMsg;
+   if(StringFind(gPushMsg, "OK") == 0) net += "  (" + IntegerToString(ago) + " saat lalu)";
+   else gc = C_SELL;
+   Text("r_net", x, y, StringSubstr(net, 0, 60), f, gc);
+   y += rowH;
+   Text("r_hint", x, y, "Klik baris timeframe untuk tunjuk garisan entry, SL dan TP", f, C_DIM);
+   y += rowH;
+   ObjectSetInteger(0, "GT_bg", OBJPROP_YSIZE, y - y0 + h / 3);
+   ChartRedraw();
+}
+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{
+   if(id != CHARTEVENT_OBJECT_CLICK) return;
+   if(sparam == "GT_title") { gMini = !gMini; Draw(); return; }
+   if(StringFind(sparam, "GT_r_tf") != 0) return;
+   int i = (int)StringToInteger(StringSubstr(sparam, 7, 1));
+   if(i < 0 || i >= NTF) return;
+   if(gSel == i) gSel = -1; else gSel = i;               // klik sekali lagi: kembali automatik
+   Draw();
 }
 
 //+------------------------------------------------------------------+
@@ -625,6 +887,7 @@ void Push()
       ok = code == 200 && StringFind(reply, "\"errors\"") < 0;
       if(!ok) { gRefId = ""; Print("updateRef: ", StringSubstr(reply, 0, 200)); }
    }
+   if(ok) gLastOk = TimeLocal();
    if(ok) gPushMsg = "OK " + TimeToString(TimeLocal(), TIME_SECONDS);
    else   gPushMsg = "Gagal (ref " + IntegerToString(code) + ")";
 }
