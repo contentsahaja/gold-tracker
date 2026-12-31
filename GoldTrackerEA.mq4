@@ -1,0 +1,599 @@
+//+------------------------------------------------------------------+
+//| GoldTrackerEA.mq4                                                |
+//| Baca struktur SMC untuk D1 H4 H1 M30 M15 M5, letak limit order,  |
+//| dan hantar status ke GitHub untuk dipaparkan oleh page tracker.  |
+//| Pasang pada SATU chart gold sahaja (timeframe apa pun).          |
+//+------------------------------------------------------------------+
+#property strict
+#property version "1.00"
+
+input string  A_ = "===== AUTO TRADING =====";
+input bool    AutoTrade        = false;  // Hidupkan auto trading
+input bool    AllowRealAccount = false;  // Benarkan akaun REAL (false = demo sahaja)
+input double  RiskPercent      = 0;      // Risiko setiap trade, % baki (WAJIB isi)
+input int     MaxPositions     = 0;      // Maksimum order serentak (WAJIB isi)
+input double  MaxDailyLossPct  = 0;      // Had rugi harian, % ekuiti awal hari (WAJIB isi)
+input double  MaxLot           = 0.10;   // Lot paling besar bagi satu order
+input double  MaxSpread        = 0.60;   // Spread paling besar, dalam harga (USD)
+input bool    TradeD1  = true;
+input bool    TradeH4  = true;
+input bool    TradeH1  = true;
+input bool    TradeM30 = true;
+input bool    TradeM15 = true;
+input bool    TradeM5  = true;
+input int     MagicBase = 770100;        // Nombor pengenalan order EA ini
+
+input string  B_ = "===== STRATEGI =====";
+input int     SwingLen   = 3;            // Bar kiri/kanan untuk sahkan swing
+input double  MinRR      = 2.0;          // RR minimum
+input double  DefaultRR  = 3.0;          // RR jika tiada liquidity yang sesuai
+input double  MaxRR      = 6.0;          // RR maksimum
+input int     MaxAgeBars = 20;           // Setup luput selepas berapa bar
+input int     MinScore   = 5;            // Skor minimum daripada 8
+
+input string  C_ = "===== GITHUB =====";
+input string  GitHubRepo  = "";          // pemilik/nama-repo
+input string  GitHubToken = "";          // Fine-grained token, repo ini sahaja
+input int     PushSeconds = 120;         // Hantar setiap berapa saat (min 60)
+
+#define NTF   6
+#define NBARS 400
+#define NOUT  120
+#define MAXSW 400
+
+struct Setup
+{
+   bool     on;
+   int      dir;       // 1 = buy, -1 = sell
+   int      state;     // 0 = tunggu retest, 1 = entry disentuh
+   int      bar;
+   datetime time;      // masa bar yang pecah struktur (ID setup)
+   double   entry, sl, tp, rr, zhi, zlo;
+   datetime ztime;
+   bool     fvg, disc, disp;
+   int      age, score, checks;
+   bool     ok;
+};
+
+struct Mark { datetime t; double p; int k; };   // k: 1 HH, 2 LH, 3 HL, 4 LL
+struct Ev   { datetime t; double p; int dir; bool mss; };
+
+struct TF
+{
+   bool   ready;
+   int    trend;
+   double e9, e21, close;
+   Setup  s;
+   Mark   m[10];
+   int    nm;
+   Ev     ev[4];
+   int    nev;
+};
+
+TF       g[NTF];
+int      TFS[NTF]   = {1440, 240, 60, 30, 15, 5};
+string   NAMES[NTF] = {"D1", "H4", "H1", "M30", "M15", "M5"};
+datetime gRetry[NTF];
+MqlRates r[];
+double   sp[MAXSW];  int sb[MAXSW];  int stp[MAXSW];  int ns = 0;
+int      gOff = 0;               // masa broker tolak UTC, saat
+datetime gLastPush = 0, gLastRun = 0;
+string   gMsg = "", gPushMsg = "";
+int      gAuto = 0;              // 1 = boleh letak order baru
+
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   if(StringFind(Symbol(), "XAU") < 0 && StringFind(Symbol(), "GOLD") < 0)
+      Print("AMARAN: chart ini bukan gold (", Symbol(), ")");
+   if(SwingLen < 1 || MinRR <= 0 || DefaultRR < MinRR || MaxRR < DefaultRR || MaxAgeBars < 1)
+   {
+      Print("Setting strategi tidak sah");
+      return(INIT_PARAMETERS_INCORRECT);
+   }
+   for(int i = 0; i < NTF; i++) { g[i].ready = false; g[i].s.on = false; gRetry[i] = 0; }
+   if(GlobalVariableCheck("GT_off")) gOff = (int)GlobalVariableGet("GT_off");
+   EventSetTimer(5);
+   return(INIT_SUCCEEDED);
+}
+
+void OnDeinit(const int reason) { EventKillTimer(); Comment(""); }
+
+void OnTick()
+{
+   if(!IsTesting())
+   {
+      // Tick baru sampai: beza masa broker dengan UTC, bundar ke 30 minit
+      gOff = (int)MathRound((double)(TimeCurrent() - TimeGMT()) / 1800.0) * 1800;
+      GlobalVariableSet("GT_off", gOff);
+   }
+   if(TimeCurrent() - gLastRun >= 5) Run();
+}
+
+void OnTimer() { Run(); }
+
+void Run()
+{
+   gLastRun = TimeCurrent();
+   for(int i = 0; i < NTF; i++) Analyze(i);
+   for(int j = 0; j < NTF; j++) ScoreSetup(j);
+   CheckAuto();
+   ManagePending();
+   if(gAuto == 1)
+      for(int k = 0; k < NTF; k++) TryOrder(k);
+   Comment("Gold Tracker\nAuto: ", gMsg, "\nGitHub: ", gPushMsg);
+   // Hantar data paling akhir supaya rangkaian perlahan tidak menahan order
+   if(!IsTesting() && TimeLocal() - gLastPush >= MathMax(60, PushSeconds))
+   {
+      gLastPush = TimeLocal();
+      Push();
+   }
+}
+
+//+------------------------------------------------------------------+
+//| STRUKTUR                                                         |
+//+------------------------------------------------------------------+
+int MarkKind(int idx)
+{
+   if(idx < 2) return(stp[idx] > 0 ? 2 : 3);
+   if(stp[idx] > 0) return(sp[idx] > sp[idx-2] ? 1 : 2);
+   return(sp[idx] > sp[idx-2] ? 3 : 4);
+}
+
+// Tambah swing dan kekalkan turutan high-low-high-low. true jika disimpan.
+bool AddSwing(int bar, double price, int type)
+{
+   if(ns > 0 && stp[ns-1] == type)
+   {
+      if((type > 0 && price <= sp[ns-1]) || (type < 0 && price >= sp[ns-1])) return(false);
+      sp[ns-1] = price; sb[ns-1] = bar;
+      return(true);
+   }
+   if(ns >= MAXSW) return(false);
+   sp[ns] = price; sb[ns] = bar; stp[ns] = type; ns++;
+   return(true);
+}
+
+bool IsPivot(int c, int type)
+{
+   for(int k = 1; k <= SwingLen; k++)
+   {
+      if(type > 0 && (r[c-k].high >= r[c].high || r[c+k].high > r[c].high)) return(false);
+      if(type < 0 && (r[c-k].low  <= r[c].low  || r[c+k].low  < r[c].low))  return(false);
+   }
+   return(true);
+}
+
+void AddEvent(int i, datetime t, double p, int dir, bool mss)
+{
+   if(g[i].nev == 4)
+   {
+      for(int k = 0; k < 3; k++) g[i].ev[k] = g[i].ev[k+1];
+      g[i].nev = 3;
+   }
+   int n = g[i].nev;
+   g[i].ev[n].t = t; g[i].ev[n].p = p; g[i].ev[n].dir = dir; g[i].ev[n].mss = mss;
+   g[i].nev = n + 1;
+}
+
+void MakeSetup(int i, int dir, int from, int b, double atr)
+{
+   if(g[i].s.on && g[i].s.state == 1 && g[i].s.dir == dir) return;  // trade masih berjalan
+   g[i].s.on = false;
+
+   // Hujung kaki yang memecahkan struktur
+   int m = from;
+   for(int k = from; k <= b; k++)
+      if((dir > 0 && r[k].low < r[m].low) || (dir < 0 && r[k].high > r[m].high)) m = k;
+   double ext = dir > 0 ? r[m].low : r[m].high;
+
+   // FVG terbesar dalam kaki itu
+   double hi = 0, lo = 0, best = 0.15 * atr;
+   int zb = -1;
+   for(int j = MathMax(m, 1); j + 1 <= b; j++)
+   {
+      double top = dir > 0 ? r[j+1].low  : r[j-1].low;
+      double bot = dir > 0 ? r[j-1].high : r[j+1].high;
+      if(top - bot > best) { best = top - bot; hi = top; lo = bot; zb = j; }
+   }
+   bool fvg = zb >= 0;
+   if(!fvg)
+   {
+      // Tiada FVG: guna order block, candle lawan terakhir di hujung kaki
+      for(int q = MathMin(m + 1, b - 1); q >= MathMax(0, m - 5); q--)
+         if((r[q].close - r[q].open) * dir < 0) { hi = r[q].high; lo = r[q].low; zb = q; break; }
+      if(zb < 0) return;
+   }
+
+   double entry = dir > 0 ? hi : lo;
+   double sl    = ext - dir * 0.10 * atr;
+   double risk  = (entry - sl) * dir;
+   if(risk < 0.30 * atr) return;                        // SL terlalu ketat
+   if((r[b].close - entry) * dir <= 0) return;          // harga sudah melepasi zon
+
+   // TP: liquidity terdekat (swing lama) yang beri RR mencukupi
+   double tp = 0;
+   for(int w = 0; w < ns; w++)
+   {
+      if(stp[w] != dir) continue;
+      double d = (sp[w] - entry) * dir;
+      if(d < MinRR * risk || d > MaxRR * risk) continue;
+      if((sp[w] - r[b].close) * dir <= 0) continue;
+      if(tp == 0 || (sp[w] - tp) * dir < 0) tp = sp[w];
+   }
+   if(tp == 0) tp = entry + dir * DefaultRR * risk;
+   if((tp - r[b].close) * dir <= 0) return;
+
+   double far = dir > 0 ? r[b].high : r[b].low;
+   g[i].s.on = true;    g[i].s.dir = dir;     g[i].s.state = 0;
+   g[i].s.bar = b;      g[i].s.time = r[b].time;
+   g[i].s.entry = NormalizeDouble(entry, Digits);
+   g[i].s.sl    = NormalizeDouble(sl, Digits);
+   g[i].s.tp    = NormalizeDouble(tp, Digits);
+   g[i].s.rr    = (tp - entry) * dir / risk;
+   g[i].s.zhi = hi;     g[i].s.zlo = lo;      g[i].s.ztime = r[zb].time;
+   g[i].s.fvg = fvg;
+   g[i].s.disc = (entry - (ext + far) / 2) * dir <= 0;
+   g[i].s.disp = MathAbs(r[b].close - r[b].open) >= atr;
+}
+
+void TrackSetup(int i, int b)
+{
+   int dir = g[i].s.dir;
+   bool atEntry = dir > 0 ? r[b].low  <= g[i].s.entry : r[b].high >= g[i].s.entry;
+   bool atSL    = dir > 0 ? r[b].low  <= g[i].s.sl    : r[b].high >= g[i].s.sl;
+   bool atTP    = dir > 0 ? r[b].high >= g[i].s.tp    : r[b].low  <= g[i].s.tp;
+   if(g[i].s.state == 0)
+   {
+      if(atEntry) { if(atSL) g[i].s.on = false; else g[i].s.state = 1; }
+      else if(atTP || b - g[i].s.bar >= MaxAgeBars) g[i].s.on = false;
+   }
+   else if(atSL || atTP) g[i].s.on = false;
+}
+
+void Analyze(int i)
+{
+   g[i].ready = false; g[i].s.on = false; g[i].trend = 0; g[i].nev = 0; g[i].nm = 0;
+   ArraySetAsSeries(r, false);
+   int n = CopyRates(Symbol(), TFS[i], 0, NBARS + 1, r);
+   if(n < NOUT) return;                                 // sejarah belum dimuat turun
+   int closed = n - 1;                                  // bar terakhir belum tutup
+   ns = 0;
+   double atr = 0, e9 = r[0].close, e21 = r[0].close;
+   double hp = 0, lp = 0; int hb = -1, lb = -1; bool hOpen = false, lOpen = false;
+
+   for(int b = 0; b < closed; b++)
+   {
+      double tr = r[b].high - r[b].low;
+      if(b > 0) tr = MathMax(tr, MathMax(MathAbs(r[b].high - r[b-1].close), MathAbs(r[b].low - r[b-1].close)));
+      atr = b == 0 ? tr : atr + (tr - atr) / 14.0;
+      e9  += (r[b].close - e9)  * 2.0 / 10.0;
+      e21 += (r[b].close - e21) * 2.0 / 22.0;
+
+      if(g[i].s.on) TrackSetup(i, b);
+
+      int c = b - SwingLen;
+      if(c >= SwingLen)
+      {
+         if(IsPivot(c, 1)  && AddSwing(c, r[c].high, 1))  { hp = r[c].high; hb = c; hOpen = true; }
+         if(IsPivot(c, -1) && AddSwing(c, r[c].low, -1))  { lp = r[c].low;  lb = c; lOpen = true; }
+      }
+      if(hOpen && r[b].close > hp)
+      {
+         hOpen = false;
+         AddEvent(i, r[b].time, hp, 1, g[i].trend < 0);
+         g[i].trend = 1;
+         MakeSetup(i, 1, hb, b, atr);
+      }
+      else if(lOpen && r[b].close < lp)
+      {
+         lOpen = false;
+         AddEvent(i, r[b].time, lp, -1, g[i].trend > 0);
+         g[i].trend = -1;
+         MakeSetup(i, -1, lb, b, atr);
+      }
+   }
+   g[i].e9 = e9; g[i].e21 = e21; g[i].close = r[closed-1].close;
+   if(g[i].s.on) g[i].s.age = closed - 1 - g[i].s.bar;
+   int first = MathMax(0, ns - 10);
+   for(int w = first; w < ns; w++)
+   {
+      int x = w - first;
+      g[i].m[x].t = r[sb[w]].time; g[i].m[x].p = sp[w]; g[i].m[x].k = MarkKind(w);
+      g[i].nm = x + 1;
+   }
+   g[i].ready = true;
+}
+
+// 8 semakan. Bit disimpan supaya page boleh tunjuk yang mana lulus.
+void ScoreSetup(int i)
+{
+   if(!g[i].s.on) return;
+   int d = g[i].s.dir, bits = 0, score = 0;
+   int up = i > 1 ? 1 : 0;                               // H1 ke bawah ikut H4, H4 ikut D1
+   bool htf = i == 0 || (g[up].ready && g[up].trend == d);
+   bool c[8];
+   c[0] = htf;
+   c[1] = g[0].ready && g[0].trend == d;
+   c[2] = (g[i].e9 - g[i].e21) * d > 0;
+   c[3] = (g[i].close - g[i].e21) * d > 0;
+   c[4] = g[i].s.fvg;
+   c[5] = g[i].s.disc;
+   c[6] = g[i].s.disp;
+   c[7] = g[i].s.rr >= 3.0 - 0.0001;
+   for(int k = 0; k < 8; k++) if(c[k]) { score++; bits += 1 << k; }
+   g[i].s.score = score; g[i].s.checks = bits;
+   g[i].s.ok = htf && score >= MinScore;
+}
+
+//+------------------------------------------------------------------+
+//| AUTO TRADING                                                     |
+//+------------------------------------------------------------------+
+string Key(string name) { return("GT_" + IntegerToString(AccountNumber()) + "_" + Symbol() + "_" + name); }
+
+int TfOfOrder()
+{
+   if(OrderSymbol() != Symbol()) return(-1);
+   int i = OrderMagicNumber() - MagicBase;
+   if(i < 0 || i >= NTF) return(-1);
+   return(i);
+}
+
+int CountOurs(int tf)
+{
+   int c = 0;
+   for(int k = OrdersTotal() - 1; k >= 0; k--)
+   {
+      if(!OrderSelect(k, SELECT_BY_POS, MODE_TRADES)) continue;
+      int i = TfOfOrder();
+      if(i >= 0 && (tf < 0 || i == tf)) c++;
+   }
+   return(c);
+}
+
+// Kira dari ekuiti keseluruhan akaun; deposit/withdraw pada hari itu turut dikira.
+bool DailyLossHit()
+{
+   double day = MathFloor((double)TimeCurrent() / 86400.0);
+   if(!GlobalVariableCheck(Key("day")) || GlobalVariableGet(Key("day")) != day)
+   {
+      GlobalVariableSet(Key("day"), day);
+      GlobalVariableSet(Key("eq"), AccountEquity());
+      GlobalVariableSet(Key("stop"), 0);
+   }
+   double start = GlobalVariableGet(Key("eq"));
+   if(start > 0 && (start - AccountEquity()) / start * 100.0 >= MaxDailyLossPct)
+      GlobalVariableSet(Key("stop"), 1);                 // kekal berhenti sampai esok
+   return(GlobalVariableGet(Key("stop")) == 1);
+}
+
+void CheckAuto()
+{
+   gAuto = 0;
+   if(!AutoTrade)                       { gMsg = "Dimatikan"; return; }
+   if(!IsDemo() && !AllowRealAccount)   { gMsg = "Akaun real dikunci"; return; }
+   if(RiskPercent <= 0 || MaxPositions <= 0 || MaxDailyLossPct <= 0)
+                                        { gMsg = "Isi RiskPercent, MaxPositions dan MaxDailyLossPct"; return; }
+   if(RiskPercent > 5)                  { gMsg = "RiskPercent melebihi 5%, dikunci"; return; }
+   if(DailyLossHit())                   { gMsg = "Had rugi harian dicapai, sambung esok"; return; }
+   if(!IsTradeAllowed())                { gMsg = "Butang AutoTrading MT4 dimatikan atau sibuk"; return; }
+   gAuto = 1; gMsg = "Aktif";
+}
+
+// Padam limit order yang setupnya sudah tamat, atau bila auto trading berhenti.
+void ManagePending()
+{
+   if(!IsTradeAllowed()) return;
+   for(int k = OrdersTotal() - 1; k >= 0; k--)
+   {
+      if(!OrderSelect(k, SELECT_BY_POS, MODE_TRADES)) continue;
+      int i = TfOfOrder();
+      if(i < 0 || (OrderType() != OP_BUYLIMIT && OrderType() != OP_SELLLIMIT)) continue;
+      bool keep = gAuto == 1;
+      if(keep && g[i].ready)
+         keep = g[i].s.on && g[i].s.state == 0 && g[i].s.ok
+                && GlobalVariableGet(Key(NAMES[i])) == (double)g[i].s.time;
+      if(!keep && !OrderDelete(OrderTicket()))
+         Print("Gagal padam order ", OrderTicket(), " ralat ", GetLastError());
+   }
+}
+
+bool TfEnabled(int i)
+{
+   if(i == 0) return(TradeD1);
+   if(i == 1) return(TradeH4);
+   if(i == 2) return(TradeH1);
+   if(i == 3) return(TradeM30);
+   if(i == 4) return(TradeM15);
+   return(TradeM5);
+}
+
+double CalcLot(double dist)
+{
+   double tv = MarketInfo(Symbol(), MODE_TICKVALUE), ts = MarketInfo(Symbol(), MODE_TICKSIZE);
+   double step = MarketInfo(Symbol(), MODE_LOTSTEP), mn = MarketInfo(Symbol(), MODE_MINLOT);
+   if(tv <= 0 || ts <= 0 || step <= 0 || dist <= 0) return(0);
+   double lot = AccountBalance() * RiskPercent / 100.0 / (dist / ts * tv);
+   lot = MathMin(lot, MathMin(MaxLot, MarketInfo(Symbol(), MODE_MAXLOT)));
+   lot = MathFloor(lot / step + 0.0000001) * step;       // sentiasa bundar ke bawah
+   if(lot < mn - 0.0000001) return(0);                   // jangan paksa lot minimum
+   return(NormalizeDouble(lot, 2));
+}
+
+void TryOrder(int i)
+{
+   if(!TfEnabled(i) || !g[i].ready || !g[i].s.on || !g[i].s.ok || g[i].s.state != 0) return;
+   if(GlobalVariableCheck(Key(NAMES[i])) && GlobalVariableGet(Key(NAMES[i])) == (double)g[i].s.time) return;
+   if(TimeCurrent() < gRetry[i]) return;
+   if(CountOurs(i) > 0 || CountOurs(-1) >= MaxPositions) return;
+   RefreshRates();
+   if(Ask - Bid > MaxSpread) return;
+
+   int    dir  = g[i].s.dir;
+   double gap  = MarketInfo(Symbol(), MODE_STOPLEVEL) * Point;
+   double now  = dir > 0 ? Ask : Bid;
+   if((now - g[i].s.entry) * dir <= gap) return;         // harga sudah di zon atau terlalu dekat
+   if(MathAbs(g[i].s.entry - g[i].s.sl) <= gap) return;
+
+   gRetry[i] = TimeCurrent() + 60;
+   double lot = CalcLot(MathAbs(g[i].s.entry - g[i].s.sl));
+   if(lot <= 0) { gMsg = "Aktif, tetapi lot minimum melebihi risiko " + NAMES[i]; return; }
+   int type = dir > 0 ? OP_BUYLIMIT : OP_SELLLIMIT;
+   int side = dir > 0 ? OP_BUY : OP_SELL;
+   if(AccountFreeMarginCheck(Symbol(), side, lot) <= 0) { gMsg = "Aktif, tetapi margin tidak cukup"; return; }
+
+   datetime expiry = g[i].s.time + (MaxAgeBars + 1) * TFS[i] * 60;
+   if(expiry < TimeCurrent() + 900) expiry = TimeCurrent() + 900;
+   string note = "GT " + NAMES[i];
+   int ticket = OrderSend(Symbol(), type, lot, g[i].s.entry, 0, g[i].s.sl, g[i].s.tp, note, MagicBase + i, expiry, clrNONE);
+   int err = ticket < 0 ? GetLastError() : 0;
+   if(ticket < 0 && err == 147)                          // broker tidak terima tarikh luput
+   {
+      ticket = OrderSend(Symbol(), type, lot, g[i].s.entry, 0, g[i].s.sl, g[i].s.tp, note, MagicBase + i, 0, clrNONE);
+      err = ticket < 0 ? GetLastError() : 0;
+   }
+   if(ticket < 0) { Print("OrderSend gagal ", NAMES[i], " ralat ", err); return; }
+   GlobalVariableSet(Key(NAMES[i]), (double)g[i].s.time);
+   Print("Order ", NAMES[i], " tiket ", ticket, " lot ", lot);
+}
+
+//+------------------------------------------------------------------+
+//| JSON (tiada nombor akaun, baki atau lot)                         |
+//+------------------------------------------------------------------+
+string N(double v)     { return(DoubleToString(v, 2)); }
+string U(datetime t)   { return(IntegerToString((long)t - gOff)); }
+string B(bool v)       { if(v) return("true"); return("false"); }
+string KindName(int k) { if(k == 1) return("HH"); if(k == 2) return("LH"); if(k == 3) return("HL"); return("LL"); }
+
+string OrdersJson(int mode)
+{
+   string o = "";
+   int count = 0;
+   int total = mode == MODE_TRADES ? OrdersTotal() : OrdersHistoryTotal();
+   for(int k = total - 1; k >= 0 && count < 20; k--)
+   {
+      if(!OrderSelect(k, SELECT_BY_POS, mode)) continue;
+      int i = TfOfOrder();
+      if(i < 0) continue;
+      int  type = OrderType();
+      bool open = type == OP_BUY || type == OP_SELL;
+      if(mode == MODE_HISTORY && !open) continue;        // limit yang dibatalkan
+      int dir = (type == OP_BUY || type == OP_BUYLIMIT) ? 1 : -1;
+      double risk = MathAbs(OrderOpenPrice() - OrderStopLoss());
+      double px = mode == MODE_HISTORY ? OrderClosePrice() : (dir > 0 ? Bid : Ask);
+      double R = (open && OrderStopLoss() > 0 && risk > 0) ? (px - OrderOpenPrice()) * dir / risk : 0;
+      datetime t = mode == MODE_HISTORY ? OrderCloseTime() : OrderOpenTime();
+      if(count > 0) o += ",";
+      o += "{\"tf\":\"" + NAMES[i] + "\",\"dir\":" + IntegerToString(dir) + ",\"open\":" + B(open)
+         + ",\"entry\":" + N(OrderOpenPrice()) + ",\"sl\":" + N(OrderStopLoss()) + ",\"tp\":" + N(OrderTakeProfit())
+         + ",\"r\":" + N(R) + ",\"t\":" + U(t) + "}";
+      count++;
+   }
+   return("[" + o + "]");
+}
+
+string TfJson(int i)
+{
+   string o = "{\"tf\":\"" + NAMES[i] + "\",\"min\":" + IntegerToString(TFS[i]) + ",\"ready\":" + B(g[i].ready);
+   if(!g[i].ready) return(o + "}");
+   o += ",\"trend\":" + IntegerToString(g[i].trend) + ",\"setup\":";
+   if(g[i].s.on)
+      o += "{\"dir\":" + IntegerToString(g[i].s.dir) + ",\"state\":" + IntegerToString(g[i].s.state)
+         + ",\"t\":" + U(g[i].s.time) + ",\"entry\":" + N(g[i].s.entry) + ",\"sl\":" + N(g[i].s.sl)
+         + ",\"tp\":" + N(g[i].s.tp) + ",\"rr\":" + N(g[i].s.rr) + ",\"age\":" + IntegerToString(g[i].s.age)
+         + ",\"score\":" + IntegerToString(g[i].s.score) + ",\"checks\":" + IntegerToString(g[i].s.checks)
+         + ",\"ok\":" + B(g[i].s.ok) + ",\"fvg\":" + B(g[i].s.fvg) + ",\"zhi\":" + N(g[i].s.zhi)
+         + ",\"zlo\":" + N(g[i].s.zlo) + ",\"zt\":" + U(g[i].s.ztime) + "}";
+   else o += "null";
+   o += ",\"swings\":[";
+   for(int k = 0; k < g[i].nm; k++)
+   {
+      if(k > 0) o += ",";
+      o += "[" + U(g[i].m[k].t) + "," + N(g[i].m[k].p) + ",\"" + KindName(g[i].m[k].k) + "\"]";
+   }
+   o += "],\"events\":[";
+   for(int e = 0; e < g[i].nev; e++)
+   {
+      if(e > 0) o += ",";
+      string nm = "BOS";
+      if(g[i].ev[e].mss) nm = "MSS";
+      o += "[" + U(g[i].ev[e].t) + "," + N(g[i].ev[e].p) + "," + IntegerToString(g[i].ev[e].dir) + ",\"" + nm + "\"]";
+   }
+   o += "],\"bars\":[";
+   ArraySetAsSeries(r, false);
+   int n = CopyRates(Symbol(), TFS[i], 0, NOUT, r);
+   for(int b = 0; b < n; b++)
+   {
+      if(b > 0) o += ",";
+      o += "[" + U(r[b].time) + "," + N(r[b].open) + "," + N(r[b].high) + "," + N(r[b].low) + "," + N(r[b].close) + "]";
+   }
+   return(o + "]}");
+}
+
+string StateJson()
+{
+   RefreshRates();
+   string mode = "DEMO";
+   if(!IsDemo()) mode = "REAL";
+   double prev = iClose(Symbol(), PERIOD_D1, 1);
+   double chg = prev > 0 ? (Bid / prev - 1) * 100 : 0;
+   string o = "{\"v\":1,\"sym\":\"XAUUSD\",\"updated\":" + IntegerToString((long)TimeGMT())
+      + ",\"tick\":" + U(TimeCurrent()) + ",\"mode\":\"" + mode + "\",\"auto\":" + B(gAuto == 1)
+      + ",\"msg\":\"" + gMsg + "\",\"bid\":" + N(Bid) + ",\"spread\":" + N(Ask - Bid) + ",\"chg\":" + N(chg)
+      + ",\"maxAge\":" + IntegerToString(MaxAgeBars) + ",\"minScore\":" + IntegerToString(MinScore)
+      + ",\"orders\":" + OrdersJson(MODE_TRADES) + ",\"history\":" + OrdersJson(MODE_HISTORY) + ",\"tfs\":[";
+   for(int i = 0; i < NTF; i++)
+   {
+      if(i > 0) o += ",";
+      o += TfJson(i);
+   }
+   return(o + "]}");
+}
+
+//+------------------------------------------------------------------+
+//| GITHUB: branch "data" sentiasa ada satu commit sahaja            |
+//+------------------------------------------------------------------+
+int Http(string method, string path, string body, string &reply)
+{
+   char data[], res[];
+   string rh = "";
+   int len = StringToCharArray(body, data, 0, WHOLE_ARRAY, CP_UTF8);
+   if(len > 0) ArrayResize(data, len - 1);               // buang null di hujung
+   string head = "Authorization: Bearer " + GitHubToken + "\r\nAccept: application/vnd.github+json\r\n"
+               + "User-Agent: gold-tracker\r\nContent-Type: application/json\r\n";
+   ResetLastError();
+   int code = WebRequest(method, "https://api.github.com/repos/" + GitHubRepo + path, head, 5000, data, res, rh);
+   reply = CharArrayToString(res, 0, WHOLE_ARRAY, CP_UTF8);
+   if(code < 0) Print("WebRequest gagal, ralat ", GetLastError(), ". Benarkan https://api.github.com dalam Options.");
+   return(code);
+}
+
+string Sha(string reply)
+{
+   int p = StringFind(reply, "\"sha\"");
+   if(p < 0) return("");
+   p = StringFind(reply, ":", p);
+   int q = StringFind(reply, "\"", p);
+   if(p < 0 || q < 0) return("");
+   return(StringSubstr(reply, q + 1, 40));
+}
+
+void Push()
+{
+   if(GitHubRepo == "" || GitHubToken == "") { gPushMsg = "Isi GitHubRepo dan GitHubToken"; return; }
+   string js = StateJson(), reply = "";
+   StringReplace(js, "\\", "\\\\");
+   StringReplace(js, "\"", "\\\"");
+   int code = Http("POST", "/git/trees",
+      "{\"tree\":[{\"path\":\"state.json\",\"mode\":\"100644\",\"type\":\"blob\",\"content\":\"" + js + "\"}]}", reply);
+   if(code != 201) { gPushMsg = "Gagal (tree " + IntegerToString(code) + ")"; return; }
+   code = Http("POST", "/git/commits", "{\"message\":\"state\",\"tree\":\"" + Sha(reply) + "\",\"parents\":[]}", reply);
+   if(code != 201) { gPushMsg = "Gagal (commit " + IntegerToString(code) + ")"; return; }
+   string sha = Sha(reply);
+   code = Http("PATCH", "/git/refs/heads/data", "{\"sha\":\"" + sha + "\",\"force\":true}", reply);
+   if(code != 200)                                       // kali pertama: branch belum wujud
+      code = Http("POST", "/git/refs", "{\"ref\":\"refs/heads/data\",\"sha\":\"" + sha + "\"}", reply);
+   if(code == 200 || code == 201) gPushMsg = "OK " + TimeToString(TimeLocal(), TIME_SECONDS);
+   else gPushMsg = "Gagal (ref " + IntegerToString(code) + ")";
+}
+//+------------------------------------------------------------------+
