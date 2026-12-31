@@ -5,7 +5,7 @@
 //| Pasang pada SATU chart gold sahaja (timeframe apa pun).          |
 //+------------------------------------------------------------------+
 #property strict
-#property version "1.00"
+#property version "1.01"
 
 input string  A_ = "===== AUTO TRADING =====";
 input bool    AutoTrade        = false;  // Hidupkan auto trading
@@ -32,8 +32,8 @@ input int     MaxAgeBars = 20;           // Setup luput selepas berapa bar
 input int     MinScore   = 5;            // Skor minimum daripada 8
 
 input string  C_ = "===== GITHUB =====";
-input string  GitHubRepo  = "";          // pemilik/nama-repo
-input string  GitHubToken = "";          // Fine-grained token, repo ini sahaja
+input string  GitHubRepo  = "";          // GitHubRepo: contoh ali123/gold-tracker
+input string  GitHubToken = "";          // GitHubToken: tampal kod github_pat_...
 input int     PushSeconds = 120;         // Hantar setiap berapa saat (min 60)
 
 #define NTF   6
@@ -78,7 +78,7 @@ MqlRates r[];
 double   sp[MAXSW];  int sb[MAXSW];  int stp[MAXSW];  int ns = 0;
 int      gOff = 0;               // masa broker tolak UTC, saat
 datetime gLastPush = 0, gLastRun = 0;
-string   gMsg = "", gPushMsg = "";
+string   gMsg = "", gPushMsg = "", gRefId = "";
 int      gAuto = 0;              // 1 = boleh letak order baru
 
 //+------------------------------------------------------------------+
@@ -553,7 +553,7 @@ string StateJson()
 //+------------------------------------------------------------------+
 //| GITHUB: branch "data" sentiasa ada satu commit sahaja            |
 //+------------------------------------------------------------------+
-int Http(string method, string path, string body, string &reply)
+int Http(string path, string body, string &reply)
 {
    char data[], res[];
    string rh = "";
@@ -562,20 +562,38 @@ int Http(string method, string path, string body, string &reply)
    string head = "Authorization: Bearer " + GitHubToken + "\r\nAccept: application/vnd.github+json\r\n"
                + "User-Agent: gold-tracker\r\nContent-Type: application/json\r\n";
    ResetLastError();
-   int code = WebRequest(method, "https://api.github.com/repos/" + GitHubRepo + path, head, 5000, data, res, rh);
+   int code = WebRequest("POST", "https://api.github.com" + path, head, 5000, data, res, rh);
    reply = CharArrayToString(res, 0, WHOLE_ARRAY, CP_UTF8);
    if(code < 0) Print("WebRequest gagal, ralat ", GetLastError(), ". Benarkan https://api.github.com dalam Options.");
+   else if(code != 200 && code != 201) Print("GitHub ", path, " ", code, ": ", StringSubstr(reply, 0, 200));
    return(code);
 }
 
-string Sha(string reply)
+// Nilai teks pertama bagi satu medan JSON
+string Field(string reply, string name)
 {
-   int p = StringFind(reply, "\"sha\"");
+   int p = StringFind(reply, "\"" + name + "\"");
    if(p < 0) return("");
    p = StringFind(reply, ":", p);
+   if(p < 0) return("");
    int q = StringFind(reply, "\"", p);
-   if(p < 0 || q < 0) return("");
-   return(StringSubstr(reply, q + 1, 40));
+   if(q < 0) return("");
+   int e = StringFind(reply, "\"", q + 1);
+   if(e < 0) return("");
+   return(StringSubstr(reply, q + 1, e - q - 1));
+}
+
+// ID branch "data" untuk GraphQL. Kosong jika branch belum wujud.
+string FindRef()
+{
+   string reply = "";
+   int slash = StringFind(GitHubRepo, "/");
+   if(slash < 1) return("");
+   string q = "{\"query\":\"query{repository(owner:\\\"" + StringSubstr(GitHubRepo, 0, slash)
+            + "\\\",name:\\\"" + StringSubstr(GitHubRepo, slash + 1, StringLen(GitHubRepo) - slash - 1)
+            + "\\\"){ref(qualifiedName:\\\"refs/heads/data\\\"){id}}}\"}";
+   if(Http("/graphql", q, reply) != 200) return("");
+   return(Field(reply, "id"));
 }
 
 void Push()
@@ -584,16 +602,30 @@ void Push()
    string js = StateJson(), reply = "";
    StringReplace(js, "\\", "\\\\");
    StringReplace(js, "\"", "\\\"");
-   int code = Http("POST", "/git/trees",
+   string repo = "/repos/" + GitHubRepo;
+   int code = Http(repo + "/git/trees",
       "{\"tree\":[{\"path\":\"state.json\",\"mode\":\"100644\",\"type\":\"blob\",\"content\":\"" + js + "\"}]}", reply);
    if(code != 201) { gPushMsg = "Gagal (tree " + IntegerToString(code) + ")"; return; }
-   code = Http("POST", "/git/commits", "{\"message\":\"state\",\"tree\":\"" + Sha(reply) + "\",\"parents\":[]}", reply);
+   code = Http(repo + "/git/commits", "{\"message\":\"state\",\"tree\":\"" + Field(reply, "sha") + "\",\"parents\":[]}", reply);
    if(code != 201) { gPushMsg = "Gagal (commit " + IntegerToString(code) + ")"; return; }
-   string sha = Sha(reply);
-   code = Http("PATCH", "/git/refs/heads/data", "{\"sha\":\"" + sha + "\",\"force\":true}", reply);
-   if(code != 200)                                       // kali pertama: branch belum wujud
-      code = Http("POST", "/git/refs", "{\"ref\":\"refs/heads/data\",\"sha\":\"" + sha + "\"}", reply);
-   if(code == 200 || code == 201) gPushMsg = "OK " + TimeToString(TimeLocal(), TIME_SECONDS);
-   else gPushMsg = "Gagal (ref " + IntegerToString(code) + ")";
+   string sha = Field(reply, "sha");
+
+   // Semua permintaan guna POST: PATCH tidak sampai dari MT4
+   if(gRefId == "") gRefId = FindRef();
+   bool ok = false;
+   if(gRefId == "")
+   {
+      code = Http(repo + "/git/refs", "{\"ref\":\"refs/heads/data\",\"sha\":\"" + sha + "\"}", reply);
+      ok = code == 201;
+   }
+   else
+   {
+      code = Http("/graphql", "{\"query\":\"mutation{updateRef(input:{refId:\\\"" + gRefId + "\\\",oid:\\\"" + sha
+         + "\\\",force:true}){ref{name}}}\"}", reply);
+      ok = code == 200 && StringFind(reply, "\"errors\"") < 0;
+      if(!ok) { gRefId = ""; Print("updateRef: ", StringSubstr(reply, 0, 200)); }
+   }
+   if(ok) gPushMsg = "OK " + TimeToString(TimeLocal(), TIME_SECONDS);
+   else   gPushMsg = "Gagal (ref " + IntegerToString(code) + ")";
 }
 //+------------------------------------------------------------------+

@@ -62,6 +62,7 @@ Guna **Strategy Tester** MT4 dengan model *Every tick*, kemudian akaun demo. Str
 
 | Mesej | Penyelesaian |
 |---|---|
+| `Gagal (ref ...)` | Pastikan guna EA versi 1.01 atau lebih baru, kemudian semak tab *Experts* |
 | `Gagal (tree 401)` | Token salah atau tamat tempoh |
 | `Gagal (tree 403)` atau `404` | Token tiada akses Contents, atau nama repo salah |
 | `Gagal (tree 409)` | Repo masih kosong, muat naik `index.html` dahulu |
